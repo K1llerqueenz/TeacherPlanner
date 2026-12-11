@@ -9,6 +9,9 @@ import requests
 SERVER_URL = os.environ.get("TEACHERPLANNER_SERVER_URL", "https://planner.ventro.it.com").rstrip("/")
 TIMEOUT = 10
 
+CONNECT_ERROR = "Could not connect to the server."
+INVALID_RESPONSE = "Server returned an invalid response."
+
 
 @dataclass
 class ApiResult:
@@ -26,6 +29,15 @@ class ApiResult:
     def unauthorised(self) -> bool:
         return self.status == 401
 
+    @property
+    def unreachable(self) -> bool:
+        # The server couldn't be reached or isn't working right now: no
+        # connection at all, a non-JSON page (e.g. a proxy or tunnel error
+        # page) or a server-side error. A wrong password is never this.
+        if self.ok:
+            return False
+        return self.status == 0 or self.status >= 500 or self.error == INVALID_RESPONSE
+
 
 def _request(
     method: str,
@@ -40,12 +52,12 @@ def _request(
             method, f"{SERVER_URL}{path}", json=payload, headers=headers, timeout=timeout
         )
     except requests.RequestException:
-        return ApiResult(False, error="Could not connect to the server.")
+        return ApiResult(False, error=CONNECT_ERROR)
 
     try:
         body = response.json()
     except ValueError:
-        return ApiResult(False, response.status_code, error="Server returned an invalid response.")
+        return ApiResult(False, response.status_code, error=INVALID_RESPONSE)
     if not isinstance(body, dict):
         body = {}
 
@@ -77,8 +89,8 @@ def register_user(username: str, email: str, password: str) -> tuple[bool, str, 
     return True, result.body.get("message", "Account created."), result.body.get("user"), result.body.get("token")
 
 
-def login_user(login_value: str, password: str) -> tuple[bool, dict | str, str | None]:
-    result = _request(
+def login(login_value: str, password: str) -> ApiResult:
+    return _request(
         "POST",
         "/login",
         {
@@ -86,6 +98,10 @@ def login_user(login_value: str, password: str) -> tuple[bool, dict | str, str |
             "password": password,
         },
     )
+
+
+def login_user(login_value: str, password: str) -> tuple[bool, dict | str, str | None]:
+    result = login(login_value, password)
     if not result.ok:
         return False, result.error, None
 

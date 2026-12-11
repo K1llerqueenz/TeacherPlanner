@@ -100,3 +100,16 @@ def test_conflict_detail_dict_becomes_message(fake_request):
     fake_request["response"] = FakeResponse(409, {"detail": {"message": "Changed elsewhere.", "version": 3}})
     result = auth_api.put_planner("tok", {}, 1)
     assert result.status == 409 and result.error == "Changed elsewhere."
+
+
+def test_unreachable_covers_server_down_but_not_wrong_password(fake_request):
+    fake_request["response"] = requests.ConnectionError()
+    assert auth_api.login("dom", "pw").unreachable
+    fake_request["response"] = FakeResponse(502, ValueError("tunnel error page"))
+    assert auth_api.login("dom", "pw").unreachable
+    fake_request["response"] = FakeResponse(503, {"detail": "Down for maintenance."})
+    assert auth_api.login("dom", "pw").unreachable
+    fake_request["response"] = FakeResponse(401, {"detail": "Wrong password."})
+    assert not auth_api.login("dom", "bad").unreachable
+    fake_request["response"] = FakeResponse(200, {"user": {"id": "u1"}, "token": "tok"})
+    assert not auth_api.login("dom", "pw").unreachable

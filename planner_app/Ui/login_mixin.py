@@ -6,12 +6,16 @@ import re
 import webbrowser
 
 from planner_app.Ui.base_app import BaseApp
-from planner_app.auth_api import login_user, register_user
+from planner_app import auth_api
+from planner_app.auth_api import register_user
 from planner_app.storage import (
     DATA_DIR,
     get_current_user,
     get_session_token,
     has_users,
+    check_offline_login,
+    remember_offline_login,
+    still_signed_in_from_older_version,
     save_data,
     set_current_user,
     logout_current_user,
@@ -116,12 +120,23 @@ class LoginMixin(BaseApp):
                 messagebox.showerror("Missing details", "Please enter your username/email and password.")
                 return
 
-            success, result, token = login_user(login_value, password)
-            if not success:
-                messagebox.showerror("Login failed", str(result))
+            result = auth_api.login(login_value, password)
+            if not result.ok:
+                if result.unreachable and self._sign_in_offline(login_value, password):
+                    return
+                if result.unreachable:
+                    messagebox.showerror(
+                        "Can't reach the server",
+                        "Teacher Planner couldn't reach the server, and offline sign-in only works "
+                        "for the account that last signed in on this computer.\n\n"
+                        "Check your username/email and password, or try again when you're online.",
+                    )
+                    return
+                messagebox.showerror("Login failed", result.error)
                 return
 
-            user = result
+            user = result.body["user"]
+            token = result.body.get("token")
 
             if user_changed_on_this_device(self.data, user):
                 # The other account's planner lives on the server. Keep a
@@ -138,6 +153,7 @@ class LoginMixin(BaseApp):
                 prepare_new_account_local_state(self.data)
 
             set_current_user(self.data, user, auto_login=True, token=token)
+            remember_offline_login(self.data, user, password)
             save_data(self.data)
             self.after_sign_in()
 
@@ -291,6 +307,7 @@ class LoginMixin(BaseApp):
 
             set_current_user(self.data, user, auto_login=True, token=token)
             prepare_new_account_local_state(self.data)
+            remember_offline_login(self.data, user, password)
             save_data(self.data)
 
             messagebox.showinfo("Account created", "Your account has been created.")
@@ -354,6 +371,37 @@ class LoginMixin(BaseApp):
         logout_current_user(self.data)
         save_data(self.data)
         self.show_login_screen()
+
+    def _sign_in_offline(self, login_value: str, password: str) -> bool:
+        """Open the local planner when the server is unreachable. Returns True if signed in."""
+        user = check_offline_login(self.data, login_value, password)
+        if user is None:
+            user = still_signed_in_from_older_version(self.data, login_value)
+            if user is None:
+                return False
+            # Save the password hash so offline sign-in works from now on.
+            remember_offline_login(self.data, user, password)
+
+        # Keep any saved server session: syncing picks up again by itself
+        # once the server is back.
+        set_current_user(self.data, user, auto_login=True)
+        save_data(self.data)
+
+        if get_session_token(self.data):
+            note = "Your changes are saved on this computer and will upload once the server is back."
+        else:
+            note = (
+                "Your changes are saved on this computer. Sign in again once the server is back "
+                "to upload them to your account."
+            )
+        messagebox.showinfo(
+            "Working offline",
+            "Teacher Planner couldn't reach the server, so you've been signed in offline.\n\n" + note,
+        )
+        self.route_signed_in_user()
+        if get_session_token(self.data):
+            self.check_session_then_sync()
+        return True
 
     def after_sign_in(self) -> None:
         if not get_session_token(self.data):
