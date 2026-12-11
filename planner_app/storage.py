@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import shutil
@@ -271,6 +273,76 @@ def logout_current_user(data: Dict[str, Any]) -> None:
     auth["token"] = None
 
 
+# -----------------------------
+# Offline sign-in
+# -----------------------------
+# After a successful online sign-in we keep a salted hash of the password on
+# this computer (never the password itself). If the server can't be reached
+# later, the same account can still sign in here and use the local planner.
+OFFLINE_HASH_ITERATIONS = 200_000
+
+
+def _hash_password(password: str, salt: bytes, iterations: int) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations).hex()
+
+
+def remember_offline_login(data: Dict[str, Any], user: Dict[str, Any], password: str) -> None:
+    salt = os.urandom(16)
+    _get_auth(data)["offline_login"] = {
+        "user": {
+            "id": user.get("id", ""),
+            "username": user.get("username", ""),
+            "email": user.get("email", ""),
+        },
+        "salt": salt.hex(),
+        "iterations": OFFLINE_HASH_ITERATIONS,
+        "hash": _hash_password(password, salt, OFFLINE_HASH_ITERATIONS),
+    }
+
+
+def _login_matches(user: Optional[Dict[str, Any]], login_value: str) -> bool:
+    if not user:
+        return False
+    wanted = login_value.strip().lower()
+    if not wanted:
+        return False
+    names = {str(user.get("username", "")).strip().lower(), str(user.get("email", "")).strip().lower()}
+    names.discard("")
+    return wanted in names
+
+
+def check_offline_login(data: Dict[str, Any], login_value: str, password: str) -> Optional[Dict[str, Any]]:
+    """Return the saved user if these details match the account last signed in on this computer."""
+    record = _get_auth(data).get("offline_login")
+    if not isinstance(record, dict) or not _login_matches(record.get("user"), login_value):
+        return None
+    try:
+        salt = bytes.fromhex(record["salt"])
+        iterations = int(record["iterations"])
+        expected = str(record["hash"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not hmac.compare_digest(_hash_password(password, salt, iterations), expected):
+        return None
+    return dict(record["user"])
+
+
+def still_signed_in_from_older_version(data: Dict[str, Any], login_value: str) -> Optional[Dict[str, Any]]:
+    """
+    Older versions signed in without a server session or a saved password
+    hash and opened the planner automatically. If this computer is still
+    signed in that way, let the same account carry on while the server is
+    unreachable, as it did before.
+    """
+    auth = _get_auth(data)
+    user = auth.get("current_user")
+    if auth.get("token") or auth.get("offline_login") or not auth.get("auto_login", True):
+        return None
+    if not _login_matches(user, login_value):
+        return None
+    return dict(user)
+
+
 def has_users(data: Dict[str, Any]) -> bool:
     # Server now owns the users list, so this just controls UI flow.
     return True
@@ -330,5 +402,8 @@ def update_current_user_password(
     if not get_current_user(data) or not token:
         return False, "Please sign out and sign in again before changing your password."
 
-    return change_password(token, current_password, new_password)
+    success, message = change_password(token, current_password, new_password)
+    if success:
+        remember_offline_login(data, get_current_user(data) or {}, new_password)
+    return success, message
 
